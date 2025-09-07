@@ -24,12 +24,12 @@ import java.util.Map;
 @RequestMapping("/api/auth")
 @RequiredArgsConstructor
 public class AuthController {
-    
+
     private final AuthenticationManager authenticationManager;
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
-    
+
     /**
      * Register a new user in the system.
      *
@@ -43,24 +43,24 @@ public class AuthController {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Username already exists"));
         }
-        
+
         if (userRepository.existsByEmail(request.getEmail())) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Email already exists"));
         }
-        
+
         // Create new user
         User user = User.builder()
                 .username(request.getUsername())
                 .email(request.getEmail())
                 .passwordHash(passwordEncoder.encode(request.getPassword()))
                 .build();
-        
+
         userRepository.save(user);
-        
+
         return ResponseEntity.ok(Map.of("message", "User registered successfully"));
     }
-    
+
     /**
      * Authenticate user and return JWT token.
      *
@@ -73,18 +73,38 @@ public class AuthController {
             Authentication authentication = authenticationManager.authenticate(
                     new UsernamePasswordAuthenticationToken(request.getUsername(), request.getPassword())
             );
-            
+
             UserDetails userDetails = (UserDetails) authentication.getPrincipal();
             String token = jwtUtil.generateToken(userDetails);
-            
+
             Map<String, Object> response = new HashMap<>();
             response.put("token", token);
             response.put("username", userDetails.getUsername());
-            
+
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Invalid credentials"));
         }
+    }
+
+    /**
+     * Get details of the currently authenticated user.
+     *
+     * @param authentication Current user authentication
+     * @return ResponseEntity with user details
+     */
+    @GetMapping("/me")
+    public ResponseEntity<?> getCurrentUser(Authentication authentication) {
+        User user = (User) authentication.getPrincipal();
+
+        Map<String, Object> userInfo = new HashMap<>();
+        userInfo.put("id", user.getId());
+        userInfo.put("username", user.getUsername());
+        userInfo.put("email", user.getEmail());
+        userInfo.put("auraId", user.getAuraId());
+        userInfo.put("createdAt", user.getCreatedAt());
+
+        return ResponseEntity.ok(userInfo);
     }
 }

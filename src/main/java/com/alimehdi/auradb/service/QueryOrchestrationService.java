@@ -1,19 +1,23 @@
 package com.alimehdi.auradb.service;
 
 import com.alimehdi.auradb.model.document.Agent;
+import com.alimehdi.auradb.model.document.Query;
 import com.alimehdi.auradb.model.dto.QueryRequest;
 import com.alimehdi.auradb.model.dto.QueryResult;
 import com.alimehdi.auradb.repository.AgentRepository;
+import com.alimehdi.auradb.repository.QueryRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
  * Service for orchestrating federated queries across multiple desktop agents.
@@ -23,14 +27,15 @@ import java.util.concurrent.TimeUnit;
 @Service
 @RequiredArgsConstructor
 public class QueryOrchestrationService {
-    
+
     private final AgentRepository agentRepository;
+    private final QueryRepository queryRepository;
     private final AgentLifecycleService agentLifecycleService;
     private final SimpMessagingTemplate messagingTemplate;
-    
+
     // Map to store pending query futures by correlation ID
     private final ConcurrentHashMap<String, CompletableFuture<Map<String, Object>>> pendingQueries = new ConcurrentHashMap<>();
-    
+
     /**
      * Execute a federated query across all online agents in an aura.
      * This method is synchronous for the client and blocks until results are aggregated.
@@ -42,13 +47,31 @@ public class QueryOrchestrationService {
     public QueryResult executeFederatedQuery(String auraId, QueryRequest request) {
         String queryId = UUID.randomUUID().toString();
         long startTime = System.currentTimeMillis();
-        
+
         log.info("Starting federated query {} for aura {}", queryId, auraId);
-        
+
         // Find all online agents for the aura
         List<Agent> onlineAgents = agentRepository.findByAuraIdAndStatus(auraId, Agent.AgentStatus.ONLINE);
-        
+
+        Query queryDoc = Query.builder()
+                .id(queryId)
+                .auraId(auraId)
+                .queryCommand(request.getQueryCommand())
+                .status(Query.QueryStatus.EXECUTING)
+                .participatingAgents(onlineAgents.stream().map(Agent::getId).collect(Collectors.toList()))
+                .totalAgents(onlineAgents.size())
+                .createdAt(Instant.now())
+                .build();
+        queryRepository.save(queryDoc);
+
         if (onlineAgents.isEmpty()) {
+            queryDoc.setStatus(Query.QueryStatus.FAILED);
+            queryDoc.setCompletedAt(Instant.now());
+            queryDoc.setExecutionTimeMs(System.currentTimeMillis() - startTime);
+            queryDoc.setAgentsResponded(0);
+            queryDoc.setResults(new ArrayList<>());
+            queryRepository.save(queryDoc);
+
             return QueryResult.builder()
                     .queryId(queryId)
                     .success(false)
@@ -60,21 +83,21 @@ public class QueryOrchestrationService {
                     .totalAgents(0)
                     .build();
         }
-        
+
         // Create futures for each agent
         List<CompletableFuture<Map<String, Object>>> agentFutures = new ArrayList<>();
-        
+
         for (Agent agent : onlineAgents) {
             if (agentLifecycleService.isAgentOnline(agent.getId())) {
                 CompletableFuture<Map<String, Object>> future = new CompletableFuture<>();
                 pendingQueries.put(queryId + "_" + agent.getId(), future);
                 agentFutures.add(future);
-                
+
                 // Send query to agent asynchronously
                 sendQueryToAgent(agent.getId(), queryId, request.getQueryCommand());
             }
         }
-        
+
         if (agentFutures.isEmpty()) {
             return QueryResult.builder()
                     .queryId(queryId)
@@ -87,19 +110,19 @@ public class QueryOrchestrationService {
                     .totalAgents(onlineAgents.size())
                     .build();
         }
-        
+
         try {
             // Wait for all agents to respond or timeout (30 seconds)
             CompletableFuture<Void> allFutures = CompletableFuture.allOf(
                     agentFutures.toArray(new CompletableFuture[0])
             );
-            
+
             allFutures.get(30, TimeUnit.SECONDS);
-            
+
             // Aggregate results
             List<Map<String, Object>> aggregatedData = new ArrayList<>();
             int successfulResponses = 0;
-            
+
             for (CompletableFuture<Map<String, Object>> future : agentFutures) {
                 try {
                     Map<String, Object> result = future.get();
@@ -115,9 +138,16 @@ public class QueryOrchestrationService {
                     log.error("Error getting result from agent future", e);
                 }
             }
-            
+
             long executionTime = System.currentTimeMillis() - startTime;
-            
+
+            queryDoc.setStatus(successfulResponses > 0 ? Query.QueryStatus.COMPLETED : Query.QueryStatus.FAILED);
+            queryDoc.setCompletedAt(Instant.now());
+            queryDoc.setExecutionTimeMs(executionTime);
+            queryDoc.setAgentsResponded(successfulResponses);
+            queryDoc.setResults(aggregatedData);
+            queryRepository.save(queryDoc);
+
             return QueryResult.builder()
                     .queryId(queryId)
                     .success(successfulResponses > 0)
@@ -128,13 +158,20 @@ public class QueryOrchestrationService {
                     .agentsResponded(successfulResponses)
                     .totalAgents(onlineAgents.size())
                     .build();
-            
+
         } catch (Exception e) {
             log.error("Error executing federated query", e);
-            
+
+            queryDoc.setStatus(Query.QueryStatus.FAILED);
+            queryDoc.setCompletedAt(Instant.now());
+            queryDoc.setExecutionTimeMs(System.currentTimeMillis() - startTime);
+            queryDoc.setAgentsResponded(0);
+            queryDoc.setResults(new ArrayList<>());
+            queryRepository.save(queryDoc);
+
             // Clean up pending queries
             cleanupPendingQueries(queryId);
-            
+
             return QueryResult.builder()
                     .queryId(queryId)
                     .success(false)
@@ -147,7 +184,7 @@ public class QueryOrchestrationService {
                     .build();
         }
     }
-    
+
     /**
      * Send a query command to a specific agent via WebSocket.
      *
@@ -158,7 +195,7 @@ public class QueryOrchestrationService {
     @Async
     public void sendQueryToAgent(String agentId, String queryId, String queryCommand) {
         String sessionId = agentLifecycleService.getSessionIdByAgent(agentId);
-        
+
         if (sessionId != null) {
             Map<String, Object> queryMessage = Map.of(
                     "type", "EXECUTE_QUERY",
@@ -166,7 +203,7 @@ public class QueryOrchestrationService {
                     "queryCommand", queryCommand,
                     "timestamp", System.currentTimeMillis()
             );
-            
+
             messagingTemplate.convertAndSendToUser(sessionId, "/queue/query", queryMessage);
             log.info("Sent query {} to agent {}", queryId, agentId);
         } else {
@@ -180,7 +217,7 @@ public class QueryOrchestrationService {
             }
         }
     }
-    
+
     /**
      * Handle query result received from an agent.
      *
@@ -191,7 +228,7 @@ public class QueryOrchestrationService {
     public void handleQueryResult(String agentId, String correlationId, Map<String, Object> result) {
         String correlationKey = correlationId + "_" + agentId;
         CompletableFuture<Map<String, Object>> future = pendingQueries.get(correlationKey);
-        
+
         if (future != null) {
             future.complete(result);
             pendingQueries.remove(correlationKey);
@@ -200,7 +237,7 @@ public class QueryOrchestrationService {
             log.warn("No pending query found for correlation key {}", correlationKey);
         }
     }
-    
+
     /**
      * Clean up pending queries for a specific query ID.
      *

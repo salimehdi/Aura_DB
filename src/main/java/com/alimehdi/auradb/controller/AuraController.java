@@ -25,31 +25,32 @@ import java.util.Map;
 @RequestMapping("/api/auras")
 @RequiredArgsConstructor
 public class AuraController {
-    
+
     private final AuraService auraService;
     private final QueryOrchestrationService queryOrchestrationService;
-    
+
     /**
      * Create a new aura for the authenticated user.
      *
-     * @param request Map containing aura name
+     * @param request Map containing aura name and optional master schema
      * @param authentication Current user authentication
      * @return ResponseEntity with created aura details
      */
     @PostMapping("/")
-    public ResponseEntity<?> createAura(@RequestBody Map<String, String> request, Authentication authentication) {
+    public ResponseEntity<?> createAura(@RequestBody Map<String, Object> request, Authentication authentication) {
         User user = (User) authentication.getPrincipal();
-        String auraName = request.get("name");
-        
+        String auraName = (String) request.get("name");
+        String masterSchema = (String) request.get("master_schema");
+
         if (auraName == null || auraName.trim().isEmpty()) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Aura name is required"));
         }
-        
-        Aura aura = auraService.createAura(auraName, user.getId());
+
+        Aura aura = auraService.createAura(auraName, user.getId(), masterSchema);
         return ResponseEntity.ok(aura);
     }
-    
+
     /**
      * Join an existing aura using a join code.
      *
@@ -61,12 +62,12 @@ public class AuraController {
     public ResponseEntity<?> joinAura(@RequestBody Map<String, String> request, Authentication authentication) {
         User user = (User) authentication.getPrincipal();
         String joinCode = request.get("joinCode");
-        
+
         if (joinCode == null || joinCode.trim().isEmpty()) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Join code is required"));
         }
-        
+
         try {
             Aura aura = auraService.joinAura(joinCode, user.getId());
             return ResponseEntity.ok(aura);
@@ -75,7 +76,7 @@ public class AuraController {
                     .body(Map.of("error", e.getMessage()));
         }
     }
-    
+
     /**
      * Get details of the aura the user belongs to.
      *
@@ -85,16 +86,16 @@ public class AuraController {
     @GetMapping("/mine")
     public ResponseEntity<?> getMyAura(Authentication authentication) {
         User user = (User) authentication.getPrincipal();
-        
+
         if (user.getAuraId() == null) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "User is not part of any aura"));
         }
-        
+
         Aura aura = auraService.getAuraById(user.getAuraId());
         return ResponseEntity.ok(aura);
     }
-    
+
     /**
      * Register a new agent for the user's aura.
      *
@@ -106,21 +107,21 @@ public class AuraController {
     public ResponseEntity<?> registerAgent(@RequestBody Map<String, String> request, Authentication authentication) {
         User user = (User) authentication.getPrincipal();
         String agentName = request.get("name");
-        
+
         if (user.getAuraId() == null) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "User is not part of any aura"));
         }
-        
+
         if (agentName == null || agentName.trim().isEmpty()) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Agent name is required"));
         }
-        
+
         String agentKey = auraService.registerAgent(user.getAuraId(), user.getId(), agentName);
         return ResponseEntity.ok(Map.of("agentKey", agentKey));
     }
-    
+
     /**
      * List all agents in the user's aura with their current status.
      *
@@ -130,16 +131,16 @@ public class AuraController {
     @GetMapping("/agents")
     public ResponseEntity<?> getAgents(Authentication authentication) {
         User user = (User) authentication.getPrincipal();
-        
+
         if (user.getAuraId() == null) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "User is not part of any aura"));
         }
-        
+
         List<Agent> agents = auraService.getAgentsByAuraId(user.getAuraId());
         return ResponseEntity.ok(agents);
     }
-    
+
     /**
      * Get paginated history of queries for the aura.
      *
@@ -150,16 +151,16 @@ public class AuraController {
     @GetMapping("/queries")
     public ResponseEntity<?> getQueries(Authentication authentication, Pageable pageable) {
         User user = (User) authentication.getPrincipal();
-        
+
         if (user.getAuraId() == null) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "User is not part of any aura"));
         }
-        
+
         Page<Query> queries = auraService.getQueriesByAuraId(user.getAuraId(), pageable);
         return ResponseEntity.ok(queries);
     }
-    
+
     /**
      * Execute a federated query across all agents in the aura.
      * This endpoint is synchronous and blocks until results are aggregated.
@@ -171,17 +172,17 @@ public class AuraController {
     @PostMapping("/query")
     public ResponseEntity<?> executeQuery(@RequestBody QueryRequest request, Authentication authentication) {
         User user = (User) authentication.getPrincipal();
-        
+
         if (user.getAuraId() == null) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "User is not part of any aura"));
         }
-        
+
         if (request.getQueryCommand() == null || request.getQueryCommand().trim().isEmpty()) {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Query command is required"));
         }
-        
+
         try {
             QueryResult result = queryOrchestrationService.executeFederatedQuery(user.getAuraId(), request);
             return ResponseEntity.ok(result);
@@ -189,5 +190,24 @@ public class AuraController {
             return ResponseEntity.badRequest()
                     .body(Map.of("error", "Query execution failed: " + e.getMessage()));
         }
+    }
+
+    /**
+     * Get the master schema of the user's aura.
+     *
+     * @param authentication Current user authentication
+     * @return ResponseEntity with master schema
+     */
+    @GetMapping("/schema")
+    public ResponseEntity<?> getAuraSchema(Authentication authentication) {
+        User user = (User) authentication.getPrincipal();
+
+        if (user.getAuraId() == null) {
+            return ResponseEntity.badRequest()
+                    .body(Map.of("error", "User is not part of any aura"));
+        }
+
+        Aura aura = auraService.getAuraById(user.getAuraId());
+        return ResponseEntity.ok(Map.of("master_schema", aura.getMasterSchema()));
     }
 }
